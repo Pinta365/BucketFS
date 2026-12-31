@@ -26,8 +26,8 @@
  * For development/testing, you can use the "Generate access token" button in the app console.
  */
 
-import "jsr:@cross/env@^1.0.2/load";
-import { requireEnv } from "jsr:@cross/env@^1.0.2";
+import "@cross/env/load";
+import { requireEnv } from "@cross/env";
 
 import {
     checkBucketAuth,

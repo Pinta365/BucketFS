@@ -16,233 +16,125 @@ export interface AWSCredentials {
  */
 export interface RequestToSign {
     method: string;
+    /** The URL, where the path must be encoded with `encodeRfc3986` */
     url: URL;
     headers: Record<string, string>;
-    body?: Uint8Array | string;
+    /** Hex encoded SHA-256 hash of the body */
+    payloadHash: string;
 }
 
 /**
- * Create HMAC-SHA256 signature
+ * Percent-encode everything except the unreserved characters of RFC 3986, as SigV4 requires.
+ * `encodeURIComponent` leaves a few more characters as they are.
  */
-async function hmacSha256(key: Uint8Array | CryptoKey, data: Uint8Array): Promise<Uint8Array> {
-    let cryptoKey: CryptoKey;
-    if (key instanceof CryptoKey) {
-        cryptoKey = key;
-    } else {
-        const keyArray = new Uint8Array(key);
-        cryptoKey = await crypto.subtle.importKey(
-            "raw",
-            keyArray,
-            { name: "HMAC", hash: "SHA-256" },
-            false,
-            ["sign"],
-        );
-    }
-
-    const dataArray = new Uint8Array(data);
-    const signature = await crypto.subtle.sign("HMAC", cryptoKey, dataArray);
-    return new Uint8Array(signature);
-}
-
-/**
- * Create signing key for SigV4
- */
-async function getSigningKey(
-    secretKey: string,
-    date: string,
-    region: string,
-    service: string,
-): Promise<CryptoKey> {
-    const kDate = await hmacSha256(
-        new TextEncoder().encode(`AWS4${secretKey}`),
-        new TextEncoder().encode(date),
-    );
-    const kRegion = await hmacSha256(kDate, new TextEncoder().encode(region));
-    const kService = await hmacSha256(kRegion, new TextEncoder().encode(service));
-    const kSigning = await hmacSha256(kService, new TextEncoder().encode("aws4_request"));
-
-    const keyArray = new Uint8Array(kSigning);
-    return await crypto.subtle.importKey(
-        "raw",
-        keyArray,
-        { name: "HMAC", hash: "SHA-256" },
-        false,
-        ["sign"],
+export function encodeRfc3986(value: string): string {
+    return encodeURIComponent(value).replace(
+        /[!'()*]/g,
+        (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`,
     );
 }
 
 /**
  * Hash data using SHA-256
+ * @returns The hex encoded hash
  */
-async function sha256(data: Uint8Array): Promise<Uint8Array> {
-    const dataArray = new Uint8Array(data);
-    const hash = await crypto.subtle.digest("SHA-256", dataArray);
-    return new Uint8Array(hash);
+export async function sha256Hex(data: Uint8Array): Promise<string> {
+    return hexEncode(new Uint8Array(await crypto.subtle.digest("SHA-256", data as BufferSource)));
+}
+
+/**
+ * Create HMAC-SHA256 signature
+ */
+async function hmacSha256(key: Uint8Array, data: string): Promise<Uint8Array> {
+    const cryptoKey = await crypto.subtle.importKey(
+        "raw",
+        key as BufferSource,
+        { name: "HMAC", hash: "SHA-256" },
+        false,
+        ["sign"],
+    );
+    return new Uint8Array(await crypto.subtle.sign("HMAC", cryptoKey, new TextEncoder().encode(data)));
 }
 
 /**
  * Hex encode bytes
  */
 function hexEncode(bytes: Uint8Array): string {
-    return Array.from(bytes)
-        .map((b) => b.toString(16).padStart(2, "0"))
-        .join("");
+    return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 /**
- * Normalize header name (lowercase)
+ * Compare by code unit, SigV4 requires an order that doesn't depend on the locale
  */
-function normalizeHeaderName(name: string): string {
-    return name.toLowerCase();
-}
-
-/**
- * Create canonical headers string
- */
-function createCanonicalHeaders(headers: Record<string, string>): { headers: string; signedHeaders: string } {
-    const normalized: Array<[string, string]> = [];
-    for (const [key, value] of Object.entries(headers)) {
-        const normalizedKey = normalizeHeaderName(key);
-        normalized.push([normalizedKey, value.trim().replace(/\s+/g, " ")]);
-    }
-    normalized.sort((a, b) => a[0].localeCompare(b[0]));
-
-    const headerString = normalized.map(([key, value]) => `${key}:${value}`).join("\n");
-    const signedHeaders = normalized.map(([key]) => key).join(";");
-
-    return { headers: headerString, signedHeaders };
+function compare(a: string, b: string): number {
+    return a < b ? -1 : a > b ? 1 : 0;
 }
 
 /**
  * Create canonical query string
  */
 function createCanonicalQueryString(url: URL): string {
-    const params: Array<[string, string]> = [];
-    for (const [key, value] of url.searchParams.entries()) {
-        params.push([key, value]);
-    }
-    params.sort((a, b) => {
-        if (a[0] !== b[0]) {
-            return a[0].localeCompare(b[0]);
-        }
-        return a[1].localeCompare(b[1]);
-    });
-
-    return params.map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`).join("&");
-}
-
-/**
- * Create canonical URI
- */
-function createCanonicalUri(url: URL): string {
-    const pathname = url.pathname || "/";
-    // Encode each path segment separately
-    return pathname
-        .split("/")
-        .map((segment) => encodeURIComponent(segment).replace(/%2F/g, "/"))
-        .join("/");
-}
-
-/**
- * Create canonical request
- */
-async function createCanonicalRequest(request: RequestToSign): Promise<string> {
-    const method = request.method;
-    const canonicalUri = createCanonicalUri(request.url);
-    const canonicalQueryString = createCanonicalQueryString(request.url);
-    const { headers: canonicalHeaders, signedHeaders } = createCanonicalHeaders(request.headers);
-
-    // Hash payload
-    let payloadHash: string;
-    if (request.body) {
-        const bodyBytes = typeof request.body === "string" ? new TextEncoder().encode(request.body) : request.body;
-        const hash = await sha256(bodyBytes);
-        payloadHash = hexEncode(hash);
-    } else {
-        payloadHash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"; // Empty string hash to avoid unnecessary computation
-    }
-
-    return [
-        method,
-        canonicalUri,
-        canonicalQueryString,
-        canonicalHeaders,
-        "",
-        signedHeaders,
-        payloadHash,
-    ].join("\n");
-}
-
-/**
- * Create string to sign
- */
-async function createStringToSign(
-    canonicalRequest: string,
-    date: string,
-    credentialScope: string,
-): Promise<string> {
-    const hashedRequest = await sha256(new TextEncoder().encode(canonicalRequest));
-    const requestHash = hexEncode(hashedRequest);
-
-    return [
-        "AWS4-HMAC-SHA256",
-        date,
-        credentialScope,
-        requestHash,
-    ].join("\n");
+    return Array.from(url.searchParams, ([name, value]) => [encodeRfc3986(name), encodeRfc3986(value)])
+        .sort((a, b) => compare(a[0], b[0]) || compare(a[1], b[1]))
+        .map(([name, value]) => `${name}=${value}`)
+        .join("&");
 }
 
 /**
  * Sign a request using AWS Signature Version 4
+ * @returns The headers to send, including the signature
  */
 export async function signRequest(
     request: RequestToSign,
     credentials: AWSCredentials,
     region: string,
     service: string = "s3",
+    now: Date = new Date(),
 ): Promise<Record<string, string>> {
-    const now = new Date();
-    const date = now.toISOString().slice(0, 10).replace(/-/g, "");
-    const time = now.toISOString().slice(11, 19).replace(/:/g, "");
-    const dateTime = `${date}T${time}Z`;
+    // For example 20250131T235959Z
+    const dateTime = now.toISOString().replace(/[-:]|\.\d+/g, "");
+    const date = dateTime.slice(0, 8);
 
-    // Ensure required headers
     const headers: Record<string, string> = {
         ...request.headers,
-        host: request.url.host,
+        "x-amz-content-sha256": request.payloadHash,
+        "x-amz-date": dateTime,
     };
 
-    if (!headers["x-amz-date"]) {
-        headers["x-amz-date"] = dateTime;
-    }
+    // The host is signed but not returned, since fetch sets it from the URL
+    const canonicalHeaders = Object.entries({ ...headers, host: request.url.host })
+        .map(([name, value]) => [name.toLowerCase(), value.trim().replace(/\s+/g, " ")])
+        .sort((a, b) => compare(a[0], b[0]));
+    const signedHeaders = canonicalHeaders.map(([name]) => name).join(";");
 
-    // Create canonical request
-    const canonicalRequest = await createCanonicalRequest({ ...request, headers });
+    const canonicalRequest = [
+        request.method,
+        // S3 expects the path as it is sent, without a second round of encoding
+        request.url.pathname,
+        createCanonicalQueryString(request.url),
+        ...canonicalHeaders.map(([name, value]) => `${name}:${value}`),
+        "",
+        signedHeaders,
+        request.payloadHash,
+    ].join("\n");
 
-    // Create credential scope
     const credentialScope = `${date}/${region}/${service}/aws4_request`;
+    const stringToSign = [
+        "AWS4-HMAC-SHA256",
+        dateTime,
+        credentialScope,
+        await sha256Hex(new TextEncoder().encode(canonicalRequest)),
+    ].join("\n");
 
-    // Create string to sign
-    const stringToSign = await createStringToSign(canonicalRequest, dateTime, credentialScope);
-
-    // Get signing key
-    const signingKey = await getSigningKey(credentials.secretAccessKey, date, region, service);
-
-    // Sign string to sign
-    const signatureBytes = await crypto.subtle.sign(
-        "HMAC",
-        signingKey,
-        new TextEncoder().encode(stringToSign),
-    );
-    const signature = hexEncode(new Uint8Array(signatureBytes));
-
-    // Create authorization header
-    const authorization = `AWS4-HMAC-SHA256 Credential=${credentials.accessKeyId}/${credentialScope}, SignedHeaders=${
-        createCanonicalHeaders(headers).signedHeaders
-    }, Signature=${signature}`;
+    let key: Uint8Array = new TextEncoder().encode(`AWS4${credentials.secretAccessKey}`);
+    for (const part of [date, region, service, "aws4_request"]) {
+        key = await hmacSha256(key, part);
+    }
+    const signature = hexEncode(await hmacSha256(key, stringToSign));
 
     return {
         ...headers,
-        Authorization: authorization,
+        Authorization:
+            `AWS4-HMAC-SHA256 Credential=${credentials.accessKeyId}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`,
     };
 }

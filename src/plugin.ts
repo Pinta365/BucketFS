@@ -1,3 +1,5 @@
+import type { BucketConfig, StorageProvider } from "./bucketConfig.ts";
+
 /**
  * Plugin interface for storage providers.
  * All storage provider plugins must implement this interface.
@@ -28,14 +30,14 @@ export interface ProviderPlugin {
     readBuffer(bucketName: string, path: string): Promise<Uint8Array | null>;
 
     /**
-     * Delete a file.
+     * Delete a file. Does nothing if the file doesn't exist.
      * @param bucketName The name of the bucket
      * @param path Path to the file
      */
     delete(bucketName: string, path: string): Promise<void>;
 
     /**
-     * Move or rename a file.
+     * Move or rename a file. Fails if the file doesn't exist.
      * @param bucketName The name of the bucket
      * @param oldPath The current path of the file
      * @param newPath The new path for the file
@@ -43,9 +45,9 @@ export interface ProviderPlugin {
     move(bucketName: string, oldPath: string, newPath: string): Promise<void>;
 
     /**
-     * List files in a directory.
+     * List all files whose path starts with a prefix.
      * @param bucketName The name of the bucket
-     * @param prefix Directory prefix to list files from (optional)
+     * @param prefix Start of the paths to list, not necessarily a whole directory name (optional)
      * @returns Array of file paths
      */
     list(bucketName: string, prefix?: string): Promise<string[]>;
@@ -61,7 +63,7 @@ export interface ProviderPlugin {
     /**
      * Check authentication/connection to the bucket.
      * @param bucketName The name of the bucket
-     * @returns True if authentication succeeds, false otherwise
+     * @returns True if authentication succeeds, false if the credentials are rejected. Other failures are thrown
      */
     checkAuth(bucketName: string): Promise<boolean>;
 }
@@ -71,98 +73,31 @@ export interface ProviderPlugin {
  * Plugins receive the full BucketConfig and are responsible for extracting
  * and validating their own required fields.
  */
-export type PluginFactory = (config: {
-    provider: string;
-    bucketName: string;
-    [key: string]: unknown;
-}) => Promise<ProviderPlugin>;
+export type PluginFactory = (config: BucketConfig) => Promise<ProviderPlugin>;
 
 /**
- * Plugin registry for managing storage provider plugins.
- * Handles lazy loading of plugins only when they are needed.
+ * The available plugins, imported only when they are needed.
+ * The import paths must be string literals, otherwise bundlers and the npm version of the package can't resolve them.
  */
-class PluginRegistry {
-    private plugins = new Map<string, PluginFactory>();
-    private pluginInstances = new Map<string, ProviderPlugin>();
+const pluginModules: Record<StorageProvider, () => Promise<{ createPlugin: PluginFactory }>> = {
+    "aws-s3": () => import("./plugins/aws-s3/index.ts"),
+    "cf-r2": () => import("./plugins/cf-r2/index.ts"),
+    "do-spaces": () => import("./plugins/do-spaces/index.ts"),
+    "dropbox": () => import("./plugins/dropbox/index.ts"),
+    "fs": () => import("./plugins/fs/index.ts"),
+    "gcs": () => import("./plugins/gcs/index.ts"),
+    "memory": () => import("./plugins/memory/index.ts"),
+};
 
-    /**
-     * Register a plugin factory for a provider.
-     * @param provider The provider name
-     * @param factory The factory function that creates the plugin instance
-     */
-    register(provider: string, factory: PluginFactory): void {
-        this.plugins.set(provider, factory);
+/**
+ * Create a plugin instance for a bucket.
+ * @param config The full bucket configuration
+ * @returns A new plugin instance
+ */
+export async function loadPlugin(config: BucketConfig): Promise<ProviderPlugin> {
+    if (!Object.hasOwn(pluginModules, config.provider)) {
+        throw new Error(`Unknown storage provider "${config.provider}"`);
     }
-
-    /**
-     * Get or create a plugin instance for a provider.
-     * @param config The full bucket configuration
-     * @returns The plugin instance
-     */
-    async getPlugin(config: {
-        provider: string;
-        bucketName: string;
-        [key: string]: unknown;
-    }): Promise<ProviderPlugin> {
-        const { provider, bucketName } = config;
-        const instanceKey = `${provider}:${bucketName}`;
-
-        if (this.pluginInstances.has(instanceKey)) {
-            return this.pluginInstances.get(instanceKey)!;
-        }
-
-        const factory = this.plugins.get(provider);
-        if (!factory) {
-            await this.loadPlugin(provider);
-            const loadedFactory = this.plugins.get(provider);
-            if (!loadedFactory) {
-                throw new Error(`Plugin for provider "${provider}" not found`);
-            }
-            const instance = await loadedFactory(config);
-            this.pluginInstances.set(instanceKey, instance);
-            return instance;
-        }
-
-        const instance = await factory(config);
-        this.pluginInstances.set(instanceKey, instance);
-        return instance;
-    }
-
-    /**
-     * Dynamically load a plugin module.
-     * @param provider The provider name
-     */
-    private async loadPlugin(provider: string): Promise<void> {
-        try {
-            const pluginModule = await import(`./plugins/${provider}/index.ts`);
-            if (pluginModule.createPlugin && typeof pluginModule.createPlugin === "function") {
-                this.register(provider, pluginModule.createPlugin);
-            } else {
-                throw new Error(`Plugin "${provider}" does not export a createPlugin function`);
-            }
-        } catch (error) {
-            throw new Error(`Failed to load plugin for provider "${provider}": ${error}`);
-        }
-    }
-
-    /**
-     * Check if a plugin is registered.
-     * @param provider The provider name
-     * @returns True if the plugin is registered
-     */
-    isRegistered(provider: string): boolean {
-        return this.plugins.has(provider);
-    }
-
-    /**
-     * Clear all plugin instances (useful for testing).
-     */
-    clearInstances(): void {
-        this.pluginInstances.clear();
-    }
+    const { createPlugin } = await pluginModules[config.provider]();
+    return await createPlugin(config);
 }
-
-/**
- * Global plugin registry instance.
- */
-export const pluginRegistry = new PluginRegistry();

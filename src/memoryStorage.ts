@@ -1,3 +1,5 @@
+import { StorageError } from "./errors.ts";
+
 /**
  * In-memory storage implementation for memory bucket provider.
  * Uses a simple Map to store file contents.
@@ -13,7 +15,7 @@ export class MemoryStorage {
      * Write content to a file path.
      */
     write(path: string, content: string | Uint8Array): void {
-        const data = typeof content === "string" ? new TextEncoder().encode(content) : content;
+        const data = typeof content === "string" ? new TextEncoder().encode(content) : new Uint8Array(content);
         this.files.set(path, data);
     }
 
@@ -21,7 +23,8 @@ export class MemoryStorage {
      * Read content from a file path.
      */
     read(path: string): Uint8Array | null {
-        return this.files.get(path) || null;
+        const content = this.files.get(path);
+        return content ? new Uint8Array(content) : null;
     }
 
     /**
@@ -55,7 +58,7 @@ export class MemoryStorage {
     copy(oldPath: string, newPath: string): void {
         const content = this.files.get(oldPath);
         if (!content) {
-            throw new Error(`Source file ${oldPath} not found`);
+            throw new StorageError(`File not found: ${oldPath}`, "not-found");
         }
         // Create a copy of the Uint8Array
         this.files.set(newPath, new Uint8Array(content));

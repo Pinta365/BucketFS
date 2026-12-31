@@ -2,16 +2,20 @@
  * Local filesystem storage implementation for fs bucket provider.
  * Uses cross-runtime compatible filesystem APIs (Deno, Node.js, Bun).
  */
+import { StorageError } from "../../errors.ts";
 import {
     dirname,
-    exists,
+    isAbsolute,
     isDir,
     isFile,
     join,
     mkdir,
-    normalize,
     readdir,
     readFile,
+    relative,
+    rename,
+    resolve,
+    sep,
     unlink,
     writeFile,
 } from "./fsCompat.ts";
@@ -20,36 +24,29 @@ export class FSStorage {
     private rootDirectory: string;
 
     constructor(rootDirectory: string) {
-        this.rootDirectory = normalize(rootDirectory);
+        this.rootDirectory = resolve(rootDirectory);
     }
 
     /**
      * Get the full path for a file.
+     * Throws if the path leads outside the root directory.
      */
     private getFullPath(path: string): string {
-        const normalizedPath = normalize(path);
-        const safePath = normalizedPath.replace(/^\/+/, "");
-        return join(this.rootDirectory, safePath);
+        const fullPath = join(this.rootDirectory, path);
+        const relativePath = relative(this.rootDirectory, fullPath);
+        if (relativePath === ".." || relativePath.startsWith(`..${sep}`) || isAbsolute(relativePath)) {
+            throw new StorageError(`Invalid path "${path}": it is outside the root directory`, "invalid-path");
+        }
+        return fullPath;
     }
 
     /**
      * Write content to a file path.
-     * Automatically creates parent directories if they don't exist.
+     * Automatically creates the root directory and parent directories if they don't exist.
      */
     async write(path: string, content: string | Uint8Array): Promise<void> {
         const fullPath = this.getFullPath(path);
-        const dirPath = dirname(fullPath);
-
-        if (dirPath && dirPath !== this.rootDirectory) {
-            try {
-                await mkdir(dirPath, { recursive: true });
-            } catch (error) {
-                if (!(await exists(dirPath))) {
-                    throw error;
-                }
-            }
-        }
-
+        await mkdir(dirname(fullPath), { recursive: true });
         await writeFile(fullPath, content);
     }
 
@@ -59,18 +56,15 @@ export class FSStorage {
     async read(path: string): Promise<Uint8Array | null> {
         const fullPath = this.getFullPath(path);
 
-        if (!(await exists(fullPath))) {
-            return null;
-        }
-
         if (!(await isFile(fullPath))) {
             return null;
         }
 
         try {
-            return await readFile(fullPath);
+            // Copied to a plain Uint8Array, since the methods of a Node.js Buffer behave differently
+            return new Uint8Array(await readFile(fullPath));
         } catch (error) {
-            if ((error as Error).name === "NotFound" || (error as Error).message.includes("ENOENT")) {
+            if ((error as { code?: string }).code === "ENOENT") {
                 return null;
             }
             throw error;
@@ -83,10 +77,6 @@ export class FSStorage {
     async delete(path: string): Promise<void> {
         const fullPath = this.getFullPath(path);
 
-        if (!(await exists(fullPath))) {
-            return;
-        }
-
         if (await isFile(fullPath)) {
             await unlink(fullPath);
         }
@@ -96,59 +86,62 @@ export class FSStorage {
      * Check if a file exists at the given path.
      */
     async exists(path: string): Promise<boolean> {
-        const fullPath = this.getFullPath(path);
-        return (await exists(fullPath)) && (await isFile(fullPath));
+        return await isFile(this.getFullPath(path));
     }
 
     /**
      * List all file paths, optionally filtered by prefix.
      * Returns relative paths (not full paths).
      */
-    async list(prefix?: string): Promise<string[]> {
-        const prefixPath = prefix ? this.getFullPath(prefix) : this.rootDirectory;
+    async list(prefix: string = ""): Promise<string[]> {
+        const normalizedPrefix = prefix.replaceAll(sep, "/").replace(/^\/+/, "");
+        // The last part of the prefix may be an incomplete name, so start in the directory above it
+        const startDirectory = normalizedPrefix.slice(0, normalizedPrefix.lastIndexOf("/") + 1);
         const files: string[] = [];
 
-        async function traverseDir(dir: string, baseDir: string): Promise<void> {
-            if (!(await exists(dir)) || !(await isDir(dir))) {
+        const traverseDir = async (dir: string): Promise<void> => {
+            if (!(await isDir(dir))) {
                 return;
             }
 
-            const entries = await readdir(dir);
-
-            for (const entry of entries) {
+            for (const entry of await readdir(dir)) {
                 const fullPath = join(dir, entry);
-                const relativePath = fullPath.substring(baseDir.length + 1).replace(/\\/g, "/");
 
                 if (await isFile(fullPath)) {
-                    files.push(relativePath);
-                } else if (await isDir(fullPath)) {
-                    await traverseDir(fullPath, baseDir);
+                    files.push(relative(this.rootDirectory, fullPath).replaceAll(sep, "/"));
+                } else {
+                    await traverseDir(fullPath);
                 }
             }
-        }
+        };
 
-        await traverseDir(prefixPath, this.rootDirectory);
+        await traverseDir(this.getFullPath(startDirectory));
 
-        if (prefix) {
-            const normalizedPrefix = normalize(prefix).replace(/^\/+/, "").replace(/\\/g, "/");
-            return files.filter((file) => file.startsWith(normalizedPrefix));
-        }
-
-        return files;
+        return files.filter((file) => file.startsWith(normalizedPrefix));
     }
 
     /**
-     * Copy a file from oldPath to newPath.
+     * Move a file from oldPath to newPath.
      */
-    async copy(oldPath: string, newPath: string): Promise<void> {
+    async move(oldPath: string, newPath: string): Promise<void> {
         const sourcePath = this.getFullPath(oldPath);
+        const targetPath = this.getFullPath(newPath);
 
-        if (!(await exists(sourcePath))) {
-            throw new Error(`Source file ${oldPath} not found`);
+        if (!(await isFile(sourcePath))) {
+            throw new StorageError(`File not found: ${oldPath}`, "not-found");
         }
 
-        const content = await readFile(sourcePath);
-        await this.write(newPath, content);
+        await mkdir(dirname(targetPath), { recursive: true });
+        try {
+            await rename(sourcePath, targetPath);
+        } catch (error) {
+            // Renaming doesn't work between devices, for example when a subdirectory is a mounted disk
+            if ((error as { code?: string }).code !== "EXDEV") {
+                throw error;
+            }
+            await writeFile(targetPath, await readFile(sourcePath));
+            await unlink(sourcePath);
+        }
     }
 
     /**

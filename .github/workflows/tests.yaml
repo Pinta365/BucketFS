@@ -1,0 +1,35 @@
+on:
+    push:
+        branches: [main]
+    pull_request:
+        branches: [main]
+    workflow_dispatch:
+
+permissions:
+    contents: read
+
+jobs:
+    deno_ci:
+        uses: cross-org/workflows/.github/workflows/deno-ci.yml@main
+        with:
+            entrypoint: mod.ts
+            lint_docs: false
+            allow_outdated: false
+    bun_ci:
+        uses: cross-org/workflows/.github/workflows/bun-ci.yml@main
+        with:
+            jsr_dependencies: "@cross/test @cross/env @std/assert"
+    # Not the shared workflow, since that includes Node.js 18 which has no global Web Crypto
+    node_ci:
+        runs-on: ubuntu-latest
+        strategy:
+            matrix:
+                node-version: [20.x, 22.x, 24.x]
+        steps:
+            - uses: actions/checkout@v5
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: ${{ matrix.node-version }}
+            - run: npx --yes jsr add @cross/test @cross/env @std/assert
+            - run: "npm pkg set type=module"
+            - run: npx --yes tsx --test test/*_test.ts

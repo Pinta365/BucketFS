@@ -17,7 +17,7 @@ aren't loaded unless needed.
          │
          ▼
 ┌─────────────────┐
-│ Plugin Registry │
+│  loadPlugin()   │
 └────────┬────────┘
          │
          ▼
@@ -36,7 +36,7 @@ aren't loaded unless needed.
 ### Key Components
 
 1. **`ProviderPlugin` Interface** (`src/plugin.ts`): Defines the contract all plugins must implement
-2. **`PluginRegistry`** (`src/plugin.ts`): Manages plugin registration and lazy loading
+2. **`loadPlugin`** (`src/plugin.ts`): Imports the plugin of a provider when it is needed and creates an instance
 3. **Plugin Implementations** (`src/plugins/`): Individual provider plugins
 4. **Core Operations** (`src/bucketCore.ts`): Delegates all operations to plugin methods
 
@@ -62,20 +62,21 @@ interface ProviderPlugin {
 - **`write`**: Write content (string or binary) to a file at the specified path
 - **`read`**: Read file content as a UTF-8 string, returns `null` if file doesn't exist
 - **`readBuffer`**: Read file content as binary (`Uint8Array`), returns `null` if file doesn't exist
-- **`delete`**: Delete a file at the specified path
-- **`move`**: Move/rename a file from `oldPath` to `newPath` (typically implemented as copy + delete)
-- **`list`**: List all file paths, optionally filtered by `prefix` (directory path)
+- **`delete`**: Delete a file at the specified path, does nothing if the file doesn't exist
+- **`move`**: Move/rename a file from `oldPath` to `newPath` (typically implemented as copy + delete), fails if the file
+  doesn't exist. Only delete the original when the copy is known to have succeeded
+- **`list`**: List all file paths, optionally filtered by `prefix` (the start of the path, not necessarily a whole
+  directory name). Fetch all pages if the service splits the list
 - **`exists`**: Check if a file exists at the specified path
-- **`checkAuth`**: Verify authentication/connection to the storage service
+- **`checkAuth`**: Verify the credentials. Returns `false` if they are rejected and throws on other failures
+
+Paths are validated before they reach the plugin: they are never empty and have no `.` or `..` segments.
 
 ## Plugin Registration
 
-Plugins are automatically discovered and loaded when needed. The registry:
-
-1. Checks if a plugin factory is already registered
-2. If not, dynamically imports the plugin from `src/plugins/{provider}/index.ts`
-3. Expects the plugin module to export a `createPlugin` function
-4. Caches plugin instances per `provider:bucketName` combination
+Plugins are listed in `pluginModules` in `src/plugin.ts`, and are only imported when their provider is used. Every
+`initBucket()` call creates a new plugin instance, so a plugin can keep state such as access tokens in the instance, but
+never in module-level variables.
 
 ## Creating a New Plugin
 
@@ -126,11 +127,7 @@ Export a `createPlugin` function that:
 3. Returns a new plugin instance
 
 ```typescript
-export async function createPlugin(config: {
-    provider: string;
-    bucketName: string;
-    [key: string]: unknown;
-}): Promise<ProviderPlugin> {
+export async function createPlugin(config: BucketConfig): Promise<ProviderPlugin> {
     // Validate required fields
     if (!config.yourRequiredField) {
         throw new Error("Your required field is missing");
@@ -190,6 +187,13 @@ export type StorageProvider =
     | "your-provider"; // Add your provider here
 ```
 
+Then add it to `pluginModules` in `src/plugin.ts`. The import path must be a plain string, otherwise the plugin can't be
+found in Node.js or by bundlers:
+
+```typescript
+"your-provider": () => import("./plugins/your-provider/index.ts"),
+```
+
 ### Step 6: Update BucketConfig Interface
 
 If your provider needs specific configuration fields, extend the `BucketConfig` interface:
@@ -232,12 +236,8 @@ class MemoryPlugin implements ProviderPlugin {
     // ... other methods
 }
 
-export async function createPlugin(config: {
-    provider: string;
-    bucketName: string;
-    [key: string]: unknown;
-}): Promise<ProviderPlugin> {
-    return new MemoryPlugin();
+export function createPlugin(): Promise<ProviderPlugin> {
+    return Promise.resolve(new MemoryPlugin());
 }
 ```
 
@@ -247,78 +247,30 @@ The filesystem plugin shows how to validate configuration:
 
 ```typescript
 // src/plugins/fs/index.ts
-export async function createPlugin(config: {
-    provider: string;
-    bucketName: string;
-    rootDirectory?: string;
-    [key: string]: unknown;
-}): Promise<ProviderPlugin> {
+export function createPlugin(config: BucketConfig): Promise<ProviderPlugin> {
     if (!config.rootDirectory) {
         throw new Error("Root directory is required for filesystem provider");
     }
-    return new FSPlugin(config.rootDirectory);
+    return Promise.resolve(new FSPlugin(config.rootDirectory));
 }
 ```
 
-### Plugin with SDK (AWS S3)
+### S3-Compatible Plugin (Cloudflare R2)
 
-The AWS S3 plugin demonstrates:
-
-- Using external SDKs
-- Lazy loading SDK commands
-- Handling SDK-specific errors
+AWS S3, Cloudflare R2 and DigitalOcean Spaces share the implementation in `src/plugins/s3-compatible/`, which uses the
+REST API directly. Other S3-compatible services only need an endpoint:
 
 ```typescript
-// src/plugins/aws-s3/index.ts
-import type { ProviderPlugin } from "../../plugin.ts";
-import type { S3Client } from "@aws-sdk/client-s3";
-
-class AWSS3Plugin implements ProviderPlugin {
-    private client: S3Client;
-
-    constructor(client: S3Client) {
-        this.client = client;
+// src/plugins/cf-r2/index.ts
+export function createPlugin(config: BucketConfig): Promise<ProviderPlugin> {
+    if (!config.accountId) {
+        throw new Error("Account ID is required for Cloudflare R2 provider");
     }
-
-    async write(bucketName: string, path: string, content: string | Uint8Array): Promise<void> {
-        const { PutObjectCommand } = await import("@aws-sdk/client-s3");
-        const command = new PutObjectCommand({
-            Bucket: bucketName,
-            Key: path,
-            Body: content,
-        });
-        await this.client.send(command);
-    }
-
-    // ... other methods
-}
-
-export async function createPlugin(config: {
-    provider: string;
-    bucketName: string;
-    region?: string;
-    credentials?: {
-        accessKeyId?: string;
-        secretAccessKey?: string;
-    };
-    [key: string]: unknown;
-}): Promise<ProviderPlugin> {
-    if (!config.region) {
-        throw new Error("Region is required for AWS S3 provider");
-    }
-    if (!config.credentials?.accessKeyId || !config.credentials?.secretAccessKey) {
-        throw new Error("Access key and secret key are required for AWS S3 provider");
-    }
-
-    const { S3Client } = await import("@aws-sdk/client-s3");
-    const client = new S3Client({
-        region: config.region,
-        credentials: {
-            accessKeyId: config.credentials.accessKeyId,
-            secretAccessKey: config.credentials.secretAccessKey,
-        },
+    return createS3CompatiblePlugin(config, "Cloudflare R2", {
+        endpoint: `https://${config.accountId}.r2.cloudflarestorage.com`,
+        region: "auto",
+        forcePathStyle: true,
     });
-    return new AWSS3Plugin(client);
 }
 ```
 
@@ -329,7 +281,7 @@ export async function createPlugin(config: {
 Always validate required configuration in your `createPlugin` function:
 
 ```typescript
-export async function createPlugin(config: YourPluginConfig): Promise<ProviderPlugin> {
+export async function createPlugin(config: BucketConfig): Promise<ProviderPlugin> {
     if (!config.requiredField) {
         throw new Error("Required field is missing");
     }
@@ -339,22 +291,23 @@ export async function createPlugin(config: YourPluginConfig): Promise<ProviderPl
 
 ### 2. Error Handling
 
-Handle provider-specific errors appropriately:
+Throw a `StorageError` from `src/errors.ts` with the right `kind` when the service reports a failure. Only use
+`not-found` when the service says that the file is missing, never for outages or rejected credentials. The helpers
+`isNotFound` and `authSucceeds` cover the common cases:
 
 ```typescript
-async checkAuth(bucketName: string): Promise<boolean> {
+async exists(bucketName: string, path: string): Promise<boolean> {
     try {
-        // Test connection
+        await this.client.getMetadata(bucketName, path);
         return true;
     } catch (error) {
-        if (error && typeof error === "object") {
-            if ("name" in error && error.name === "Forbidden") {
-                return false;
-            }
-            // Handle other error types
-        }
+        if (isNotFound(error)) return false;
         throw error;
     }
+}
+
+async checkAuth(bucketName: string): Promise<boolean> {
+    return await authSucceeds(() => this.client.getBucket(bucketName));
 }
 ```
 
@@ -449,10 +402,9 @@ To add a new provider plugin:
 2. ✅ Implement `ProviderPlugin` interface
 3. ✅ Export `createPlugin` function
 4. ✅ Add dependencies to `deno.json` (if needed)
-5. ✅ Update `StorageProvider` type in `bucketConfig.ts`
+5. ✅ Update `StorageProvider` type in `bucketConfig.ts` and `pluginModules` in `plugin.ts`
 6. ✅ Add configuration fields to `BucketConfig` (if needed)
 7. ✅ Write tests
 8. ✅ Update README.md with usage examples
 
-The plugin system handles the rest automatically - your plugin will be discovered and loaded when users initialize a
-bucket with your provider!
+Your plugin is then loaded when users initialize a bucket with your provider!

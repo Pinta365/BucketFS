@@ -8,8 +8,8 @@
  * if they are missing when using requireEnv().
  */
 
-import "jsr:@cross/env@^1.0.2/load";
-import { requireEnv } from "jsr:@cross/env@^1.0.2";
+import "@cross/env/load";
+import { requireEnv } from "@cross/env";
 
 import { deleteFile, fileExists, initBucket, listFiles, readFile, writeFile } from "../mod.ts";
 

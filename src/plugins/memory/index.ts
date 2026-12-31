@@ -35,7 +35,11 @@ class MemoryPlugin implements ProviderPlugin {
     }
 
     move(_bucketName: string, oldPath: string, newPath: string): Promise<void> {
-        this.storage.copy(oldPath, newPath);
+        try {
+            this.storage.copy(oldPath, newPath);
+        } catch (error) {
+            return Promise.reject(error);
+        }
         this.storage.delete(oldPath);
         return Promise.resolve();
     }
@@ -55,18 +59,8 @@ class MemoryPlugin implements ProviderPlugin {
 
 /**
  * Create a memory storage plugin instance.
- * @param config Full bucket configuration
  * @returns A new MemoryPlugin instance
  */
-export async function createPlugin(config: {
-    provider: string;
-    bucketName: string;
-    region?: string;
-    accountId?: string;
-    projectId?: string;
-    rootDirectory?: string;
-    credentials?: unknown;
-    cache?: unknown;
-}): Promise<ProviderPlugin> {
-    return new MemoryPlugin();
+export function createPlugin(): Promise<ProviderPlugin> {
+    return Promise.resolve(new MemoryPlugin());
 }

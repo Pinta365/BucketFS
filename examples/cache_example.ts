@@ -1,4 +1,3 @@
-// deno-lint-ignore-file no-import-prefix
 /**
  * This example demonstrates BucketFS caching capabilities. It shows how to enable caching,
  * demonstrates cache performance improvements, and shows cache management features.
@@ -8,8 +7,8 @@
  * if they are missing when using requireEnv().
  */
 
-import "jsr:@cross/env@^1.0.2/load";
-import { requireEnv } from "jsr:@cross/env@^1.0.2";
+import "@cross/env/load";
+import { requireEnv } from "@cross/env";
 
 import { clearCache, fileExists, getCacheStats, initBucket, listFiles, readFile, writeFile } from "../mod.ts";
 

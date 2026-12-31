@@ -1,6 +1,6 @@
 import { Cache, removeCache, setCache } from "./cache.ts";
 import type { CacheOptions } from "./cache.ts";
-import { pluginRegistry } from "./plugin.ts";
+import { loadPlugin } from "./plugin.ts";
 import type { ProviderPlugin } from "./plugin.ts";
 
 /**
@@ -153,6 +153,9 @@ const bucketInstances = new Map<string, BucketInstance>();
 /**
  * Initialize a bucket with the specified configuration.
  *
+ * Every call creates a new, independent instance. Initializing a name that is already in use replaces
+ * that instance, so give buckets with the same `bucketName` different names.
+ *
  * @param config The configuration for the bucket
  * @param name Optional name for the bucket instance (defaults to bucketName)
  * @returns The name of the initialized bucket
@@ -179,7 +182,7 @@ export async function initBucket(config: BucketConfig, name?: string): Promise<s
     const { provider, bucketName } = config;
     const instanceName = name || bucketName;
 
-    const plugin = await pluginRegistry.getPlugin(config as Parameters<typeof pluginRegistry.getPlugin>[0]);
+    const plugin = await loadPlugin(config);
 
     bucketInstances.set(instanceName, {
         plugin,
@@ -188,6 +191,7 @@ export async function initBucket(config: BucketConfig, name?: string): Promise<s
         cacheOptions: config.cache,
     });
 
+    removeCache(instanceName);
     if (config.cache?.enabled) {
         const cache = new Cache(
             config.cache.maxSize ?? 1000,
@@ -217,13 +221,20 @@ export async function initBucket(config: BucketConfig, name?: string): Promise<s
  * ```
  */
 export function getBucket(name?: string): BucketInstance {
-    const instanceName = name || Array.from(bucketInstances.keys())[0];
+    const instanceName = getInstanceName(name);
 
     if (!instanceName || !bucketInstances.has(instanceName)) {
         throw new Error(`Bucket instance "${instanceName}" not found. Call initBucket() first.`);
     }
 
     return bucketInstances.get(instanceName)!;
+}
+
+/**
+ * Resolve the name of a bucket instance, where no name means the first initialized bucket.
+ */
+export function getInstanceName(name?: string): string {
+    return name || Array.from(bucketInstances.keys())[0];
 }
 
 /**

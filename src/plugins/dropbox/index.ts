@@ -1,3 +1,5 @@
+import type { BucketConfig } from "../../bucketConfig.ts";
+import { authSucceeds, isNotFound } from "../../errors.ts";
 import type { ProviderPlugin } from "../../plugin.ts";
 import { API_ENDPOINTS, apiRequest } from "./api.ts";
 
@@ -33,26 +35,8 @@ class DropboxPlugin implements ProviderPlugin {
     }
 
     async read(bucketName: string, path: string): Promise<string | null> {
-        try {
-            const dropboxPath = this.getDropboxPath(bucketName, path);
-            const response = await apiRequest<{ fileBinary?: Uint8Array }>(
-                this.accessToken,
-                API_ENDPOINTS.FILES_DOWNLOAD,
-                {
-                    apiArg: { path: dropboxPath },
-                },
-            );
-
-            if (response.fileBinary) {
-                return new TextDecoder().decode(response.fileBinary);
-            }
-            return null;
-        } catch (error) {
-            if (error instanceof Error && error.message.includes("File not found")) {
-                return null;
-            }
-            throw error;
-        }
+        const content = await this.readBuffer(bucketName, path);
+        return content === null ? null : new TextDecoder().decode(content);
     }
 
     async readBuffer(bucketName: string, path: string): Promise<Uint8Array | null> {
@@ -71,7 +55,7 @@ class DropboxPlugin implements ProviderPlugin {
             }
             return null;
         } catch (error) {
-            if (error instanceof Error && error.message.includes("File not found")) {
+            if (isNotFound(error)) {
                 return null;
             }
             throw error;
@@ -79,13 +63,18 @@ class DropboxPlugin implements ProviderPlugin {
     }
 
     async delete(bucketName: string, path: string): Promise<void> {
+        // Dropbox would delete a folder with everything in it
+        if (!(await this.exists(bucketName, path))) {
+            return;
+        }
+
         try {
             const dropboxPath = this.getDropboxPath(bucketName, path);
             await apiRequest(this.accessToken, API_ENDPOINTS.FILES_DELETE, {
                 apiArg: { path: dropboxPath },
             });
         } catch (error) {
-            if (error instanceof Error && error.message.includes("File not found")) {
+            if (isNotFound(error)) {
                 return;
             }
             throw error;
@@ -107,7 +96,10 @@ class DropboxPlugin implements ProviderPlugin {
 
     async list(bucketName: string, prefix?: string): Promise<string[]> {
         const bucketPath = `/${bucketName.startsWith("/") ? bucketName.slice(1) : bucketName}`;
-        const dropboxPath = prefix ? this.getDropboxPath(bucketName, prefix) : bucketPath;
+        const normalizedPrefix = (prefix ?? "").replace(/^\/+/, "");
+        // The last part of the prefix may be an incomplete name, so list the folder above it
+        const folder = normalizedPrefix.slice(0, Math.max(normalizedPrefix.lastIndexOf("/"), 0));
+        const dropboxPath = folder ? this.getDropboxPath(bucketName, folder) : bucketPath;
 
         try {
             let response = await apiRequest<{
@@ -128,7 +120,8 @@ class DropboxPlugin implements ProviderPlugin {
                 for (const entry of entries) {
                     if (entry[".tag"] === "file" && entry.path_display) {
                         const fullPath = entry.path_display;
-                        if (fullPath.startsWith(bucketPrefix)) {
+                        // Dropbox ignores case, so the folder may be displayed differently
+                        if (fullPath.slice(0, bucketPrefix.length).toLowerCase() === bucketPrefix.toLowerCase()) {
                             files.push(fullPath.slice(bucketPrefix.length));
                         } else {
                             files.push(fullPath);
@@ -150,14 +143,9 @@ class DropboxPlugin implements ProviderPlugin {
                 processEntries(response.entries);
             }
 
-            if (prefix) {
-                const normalizedPrefix = prefix.replace(/^\/+/, "").replace(/\\/g, "/");
-                return files.filter((file) => file.startsWith(normalizedPrefix));
-            }
-
-            return files;
+            return files.filter((file) => file.startsWith(normalizedPrefix));
         } catch (error) {
-            if (error instanceof Error && error.message.includes("File not found")) {
+            if (isNotFound(error)) {
                 return [];
             }
             throw error;
@@ -177,28 +165,15 @@ class DropboxPlugin implements ProviderPlugin {
 
             return response[".tag"] === "file";
         } catch (error) {
-            if (error instanceof Error && error.message.includes("File not found")) {
+            if (isNotFound(error)) {
                 return false;
             }
-            return false;
+            throw error;
         }
     }
 
     async checkAuth(_bucketName: string): Promise<boolean> {
-        try {
-            await apiRequest(this.accessToken, API_ENDPOINTS.USERS_GET_CURRENT_ACCOUNT);
-            return true;
-        } catch (error) {
-            if (error instanceof Error) {
-                if (error.message.includes("401") || error.message.includes("expired_access_token")) {
-                    return false;
-                }
-                if (error.message.includes("403") || error.message.includes("invalid_access_token")) {
-                    return false;
-                }
-            }
-            return false;
-        }
+        return await authSucceeds(() => apiRequest(this.accessToken, API_ENDPOINTS.USERS_GET_CURRENT_ACCOUNT));
     }
 }
 
@@ -207,17 +182,7 @@ class DropboxPlugin implements ProviderPlugin {
  * @param config Full bucket configuration
  * @returns A new DropboxPlugin instance
  */
-export function createPlugin(config: {
-    provider: string;
-    bucketName: string;
-    region?: string;
-    accountId?: string;
-    projectId?: string;
-    rootDirectory?: string;
-    credentials?: unknown;
-    cache?: unknown;
-    [key: string]: unknown;
-}): Promise<ProviderPlugin> {
+export function createPlugin(config: BucketConfig): Promise<ProviderPlugin> {
     const credentials = config.credentials as { accessToken?: string } | undefined;
     if (!credentials?.accessToken) {
         throw new Error("Access token is required for Dropbox provider. Provide it in credentials.accessToken");

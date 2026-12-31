@@ -3,8 +3,9 @@
  *   TEST_GCS, TEST_S3, TEST_R2, TEST_DO, TEST_DROPBOX
  * If the variable is not set, the default value below is used.
  */
-import "jsr:@cross/env@^1.0.2/load";
-import { getEnv, requireEnv } from "jsr:@cross/env@^1.0.2";
+import { test } from "@cross/test";
+import "@cross/env/load";
+import { getEnv, requireEnv } from "@cross/env";
 import { checkBucketAuth, initBucket, resetBucket } from "../mod.ts";
 
 function envFlag(name: string, fallback: boolean): boolean {
@@ -13,16 +14,14 @@ function envFlag(name: string, fallback: boolean): boolean {
     return ["1", "true", "yes"].includes(val.toLowerCase());
 }
 
-const TEST_GCS = envFlag("TEST_GCS", true);
-const TEST_S3 = envFlag("TEST_S3", true);
-const TEST_R2 = envFlag("TEST_R2", true);
+const TEST_GCS = envFlag("TEST_GCS", false);
+const TEST_S3 = envFlag("TEST_S3", false);
+const TEST_R2 = envFlag("TEST_R2", false);
 const TEST_DO = envFlag("TEST_DO", false);
 const TEST_DROPBOX = envFlag("TEST_DROPBOX", false);
 
-Deno.test({
-    name: "BucketFS initBucket and authentication: Google Cloud Storage",
-    ignore: !TEST_GCS,
-    async fn() {
+if (TEST_GCS) {
+    test("BucketFS initBucket and authentication: Google Cloud Storage", async () => {
         await initBucket({
             provider: "gcs",
             bucketName: requireEnv("GCS_BUCKET_NAME"),
@@ -35,13 +34,11 @@ Deno.test({
         const ok = await checkBucketAuth();
         if (!ok) throw new Error("Authentication failed for GCS");
         resetBucket();
-    },
-});
+    });
+}
 
-Deno.test({
-    name: "BucketFS initBucket and authentication: AWS S3",
-    ignore: !TEST_S3,
-    async fn() {
+if (TEST_S3) {
+    test("BucketFS initBucket and authentication: AWS S3", async () => {
         await initBucket({
             provider: "aws-s3",
             bucketName: requireEnv("S3_BUCKET_NAME"),
@@ -54,13 +51,11 @@ Deno.test({
         const ok = await checkBucketAuth();
         if (!ok) throw new Error("Authentication failed for AWS S3");
         resetBucket();
-    },
-});
+    });
+}
 
-Deno.test({
-    name: "BucketFS initBucket and authentication: Cloudflare R2",
-    ignore: !TEST_R2,
-    async fn() {
+if (TEST_R2) {
+    test("BucketFS initBucket and authentication: Cloudflare R2", async () => {
         await initBucket({
             provider: "cf-r2",
             bucketName: requireEnv("R2_BUCKET_NAME"),
@@ -73,13 +68,11 @@ Deno.test({
         const ok = await checkBucketAuth();
         if (!ok) throw new Error("Authentication failed for Cloudflare R2");
         resetBucket();
-    },
-});
+    });
+}
 
-Deno.test({
-    name: "BucketFS initBucket and authentication: DigitalOcean Spaces",
-    ignore: !TEST_DO,
-    async fn() {
+if (TEST_DO) {
+    test("BucketFS initBucket and authentication: DigitalOcean Spaces", async () => {
         await initBucket({
             provider: "do-spaces",
             bucketName: requireEnv("DO_SPACES_BUCKET_NAME"),
@@ -92,13 +85,11 @@ Deno.test({
         const ok = await checkBucketAuth();
         if (!ok) throw new Error("Authentication failed for DigitalOcean Spaces");
         resetBucket();
-    },
-});
+    });
+}
 
-Deno.test({
-    name: "BucketFS initBucket and authentication: Dropbox",
-    ignore: !TEST_DROPBOX,
-    async fn() {
+if (TEST_DROPBOX) {
+    test("BucketFS initBucket and authentication: Dropbox", async () => {
         await initBucket({
             provider: "dropbox",
             bucketName: requireEnv("DROPBOX_BUCKET_NAME"),
@@ -109,5 +100,5 @@ Deno.test({
         const ok = await checkBucketAuth();
         if (!ok) throw new Error("Authentication failed for Dropbox");
         resetBucket();
-    },
-});
+    });
+}

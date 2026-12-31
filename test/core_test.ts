@@ -22,8 +22,19 @@ import { Cache } from "../src/cache.ts";
 
 const memory: BucketConfig = { provider: "memory", bucketName: "bucket" };
 
-test("Paths that are empty or contain dot segments are rejected", async () => {
-    resetBucket();
+/** A test that starts without buckets and leaves none behind, since some runtimes run all files in one process */
+function isolatedTest(name: string, run: () => void | Promise<void>): void {
+    test(name, async () => {
+        resetBucket();
+        try {
+            await run();
+        } finally {
+            resetBucket();
+        }
+    });
+}
+
+isolatedTest("Paths that are empty or contain dot segments are rejected", async () => {
     await initBucket(memory);
     for (const path of ["", "/", "//", "..", "../a", "a/../b", "a/..", "./a", "a/./b"]) {
         await assertRejects(() => writeFile(path, "x"), StorageError, "Invalid path");
@@ -38,15 +49,14 @@ test("Paths that are empty or contain dot segments are rejected", async () => {
     }
 });
 
-test("Unknown providers are rejected", async () => {
+isolatedTest("Unknown providers are rejected", async () => {
     for (const provider of ["nope", "toString"]) {
         const config = { provider, bucketName: "bucket" } as unknown as BucketConfig;
         await assertRejects(() => initBucket(config), Error, "Unknown storage provider");
     }
 });
 
-test("Buckets with the same bucketName are independent", async () => {
-    resetBucket();
+isolatedTest("Buckets with the same bucketName are independent", async () => {
     await initBucket(memory, "one");
     await initBucket(memory, "two");
     await writeFile("file", "1", "one");
@@ -55,8 +65,7 @@ test("Buckets with the same bucketName are independent", async () => {
     assertEquals(await readFile("file", "two"), "2");
 });
 
-test("Initializing a bucket again starts over", async () => {
-    resetBucket();
+isolatedTest("Initializing a bucket again starts over", async () => {
     await initBucket({ ...memory, cache: { enabled: true } });
     await writeFile("file", "old");
     await initBucket(memory);
@@ -64,8 +73,7 @@ test("Initializing a bucket again starts over", async () => {
     assertEquals(getCacheStats("bucket"), null);
 });
 
-test("Moving a file to its own path keeps it", async () => {
-    resetBucket();
+isolatedTest("Moving a file to its own path keeps it", async () => {
     await initBucket(memory);
     await writeFile("file", "content");
     await moveFile("file", "file");
@@ -74,8 +82,7 @@ test("Moving a file to its own path keeps it", async () => {
     await assertRejects(() => moveFile("missing", "other"), Error, "File not found");
 });
 
-test("The memory provider doesn't share arrays with the caller", async () => {
-    resetBucket();
+isolatedTest("The memory provider doesn't share arrays with the caller", async () => {
     await initBucket(memory);
     const data = new Uint8Array([1, 2, 3]);
     await writeFile("file", data);
@@ -84,8 +91,7 @@ test("The memory provider doesn't share arrays with the caller", async () => {
     assertEquals(await readBuffer("file"), new Uint8Array([1, 2, 3]));
 });
 
-test("Cached binary content survives being read as text", async () => {
-    resetBucket();
+isolatedTest("Cached binary content survives being read as text", async () => {
     await initBucket({ ...memory, cache: { enabled: true, includeWrites: false } });
     const data = new Uint8Array([0xff, 0xfe, 0x00, 0x80]);
     await writeFile("file", data);
@@ -97,7 +103,7 @@ test("Cached binary content survives being read as text", async () => {
     assertEquals(await readBuffer("file"), data);
 });
 
-test("The cache is updated or invalidated by changes", async () => {
+isolatedTest("The cache is updated or invalidated by changes", async () => {
     for (const includeWrites of [true, false]) {
         resetBucket();
         await initBucket({ ...memory, cache: { enabled: true, includeWrites } });
@@ -117,8 +123,7 @@ test("The cache is updated or invalidated by changes", async () => {
     }
 });
 
-test("A failed write leaves nothing in the cache", async () => {
-    resetBucket();
+isolatedTest("A failed write leaves nothing in the cache", async () => {
     await initBucket({ ...memory, cache: { enabled: true } });
     await writeFile("file", "old");
     const { plugin } = getBucket();
@@ -131,15 +136,14 @@ test("A failed write leaves nothing in the cache", async () => {
     assertEquals(await readFile("file"), "new");
 });
 
-test("The default bucket doesn't use the cache of another bucket", async () => {
-    resetBucket();
+isolatedTest("The default bucket doesn't use the cache of another bucket", async () => {
     await initBucket(memory, "first");
     await initBucket({ ...memory, cache: { enabled: true } }, "second");
     await writeFile("file", "2", "second");
     assertEquals(await readFile("file"), null);
 });
 
-test("Cache: a slow read doesn't replace newer content", async () => {
+isolatedTest("Cache: a slow read doesn't replace newer content", async () => {
     const cache = new Cache();
     let finishRead = (_content: Uint8Array) => {};
     const read = cache.read("key", () => new Promise((resolve) => finishRead = resolve));
@@ -149,7 +153,7 @@ test("Cache: a slow read doesn't replace newer content", async () => {
     assertEquals(cache.get("key"), new Uint8Array([2]));
 });
 
-test("Cache: nothing is cached when overlapping writes finish in an unknown order", async () => {
+isolatedTest("Cache: nothing is cached when overlapping writes finish in an unknown order", async () => {
     const cache = new Cache();
     let finishFirst = () => {};
     const first = cache.change("key", () => new Promise((resolve) => finishFirst = resolve), new Uint8Array([1]));
@@ -159,7 +163,7 @@ test("Cache: nothing is cached when overlapping writes finish in an unknown orde
     assertEquals(cache.get("key"), null);
 });
 
-test("Cache: evicts the least recently used entry", () => {
+isolatedTest("Cache: evicts the least recently used entry", () => {
     const cache = new Cache(2);
     cache.set("a", new Uint8Array(1));
     cache.set("b", new Uint8Array(1));
@@ -170,7 +174,7 @@ test("Cache: evicts the least recently used entry", () => {
     assertEquals(cache.size, 2);
 });
 
-test("Cache: keeps track of the used memory", () => {
+isolatedTest("Cache: keeps track of the used memory", () => {
     const cache = new Cache(undefined, 100);
     cache.set("a", new Uint8Array(40));
     cache.set("b", new Uint8Array(40));
@@ -182,8 +186,7 @@ test("Cache: keeps track of the used memory", () => {
     assertEquals([cache.size, cache.memorySize], [0, 0]);
 });
 
-test("Listing by prefix matches incomplete names", async () => {
-    resetBucket();
+isolatedTest("Listing by prefix matches incomplete names", async () => {
     await initBucket(memory);
     await writeFile("hello.txt", "");
     await writeFile("dir/hello.txt", "");

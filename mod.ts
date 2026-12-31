@@ -19,6 +19,10 @@
 // Types
 export type { BucketConfig, BucketInstance, StorageProvider } from "./src/bucketConfig.ts";
 export type { CacheOptions } from "./src/cache.ts";
+export type { ProviderPlugin } from "./src/plugin.ts";
+
+// Errors
+export { StorageError, type StorageErrorKind } from "./src/errors.ts";
 
 // Configuration functions
 export { getBucket, initBucket, listBuckets, resetBucket } from "./src/bucketConfig.ts";

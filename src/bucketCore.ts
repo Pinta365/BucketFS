@@ -1,5 +1,15 @@
-import { getBucket } from "./bucketConfig.ts";
-import { getCache } from "./cache.ts";
+import { getBucket, getInstanceName } from "./bucketConfig.ts";
+import type { BucketInstance } from "./bucketConfig.ts";
+import { type Cache, getCache } from "./cache.ts";
+import { StorageError } from "./errors.ts";
+import { assertValidPath } from "./path.ts";
+
+/**
+ * Get the bucket instance for an operation together with its own cache, if it has one.
+ */
+function getBucketWithCache(name?: string): { bucket: BucketInstance; cache: Cache | null } {
+    return { bucket: getBucket(name), cache: getCache(getInstanceName(name)) };
+}
 
 /**
  * Write content to a file in the bucket.
@@ -23,18 +33,16 @@ import { getCache } from "./cache.ts";
  * ```
  */
 export async function writeFile(path: string, content: string | Uint8Array, bucketName?: string): Promise<void> {
-    const bucket = getBucket(bucketName);
-    if (!bucket) {
-        throw new Error(`Bucket ${bucketName || "default"} not initialized`);
-    }
+    assertValidPath(path);
+    const { bucket, cache } = getBucketWithCache(bucketName);
+    // Copied, so that changing the array during the write doesn't make the storage and the cache differ
+    const data = typeof content === "string" ? new TextEncoder().encode(content) : new Uint8Array(content);
+    const write = () => bucket.plugin.write(bucket.bucketName, path, data);
 
-    await bucket.plugin.write(bucket.bucketName, path, content);
-
-    const cache = getCache(bucketName);
-    if (cache && bucket.cacheOptions?.enabled && bucket.cacheOptions?.includeWrites !== false) {
-        const cacheKey = `${bucket.bucketName}:${path}`;
-        cache.set(cacheKey, content);
+    if (!cache) {
+        return await write();
     }
+    await cache.change(path, write, bucket.cacheOptions?.includeWrites !== false ? data : undefined);
 }
 
 /**
@@ -58,42 +66,8 @@ export async function writeFile(path: string, content: string | Uint8Array, buck
  * ```
  */
 export async function readFile(path: string, bucketName?: string): Promise<string | null> {
-    const bucket = getBucket(bucketName);
-    if (!bucket) {
-        throw new Error(`Bucket ${bucketName || "default"} not initialized`);
-    }
-
-    const cache = getCache(bucketName);
-    const cacheKey = `${bucket.bucketName}:${path}`;
-
-    if (cache && bucket.cacheOptions?.enabled && bucket.cacheOptions?.includeReads !== false) {
-        const cachedContent = cache.get(cacheKey);
-        if (cachedContent !== null) {
-            return typeof cachedContent === "string" ? cachedContent : new TextDecoder().decode(cachedContent);
-        }
-    }
-
-    try {
-        const content = await bucket.plugin.read(bucket.bucketName, path);
-
-        if (content !== null && cache && bucket.cacheOptions?.enabled && bucket.cacheOptions?.includeReads !== false) {
-            cache.set(cacheKey, content);
-        }
-
-        return content;
-    } catch (error: unknown) {
-        if (error instanceof Error) {
-            if (error.name === "NoSuchKey" || error.name === "NotFound") {
-                return null;
-            }
-            if ("code" in error && typeof error.code === "number" && error.code === 404) {
-                return null;
-            }
-            throw error;
-        }
-        const errorMessage = String(error);
-        throw new Error(`An unexpected non-Error value was thrown during file read: ${errorMessage}`);
-    }
+    const content = await readBuffer(path, bucketName);
+    return content === null ? null : new TextDecoder().decode(content);
 }
 
 /**
@@ -118,49 +92,18 @@ export async function readFile(path: string, bucketName?: string): Promise<strin
  * ```
  */
 export async function readBuffer(path: string, bucketName?: string): Promise<Uint8Array | null> {
-    const bucket = getBucket(bucketName);
-    if (!bucket) {
-        throw new Error(`Bucket ${bucketName || "default"} not initialized`);
+    assertValidPath(path);
+    const { bucket, cache } = getBucketWithCache(bucketName);
+    const read = () => bucket.plugin.readBuffer(bucket.bucketName, path);
+
+    if (!cache || bucket.cacheOptions?.includeReads === false) {
+        return await read();
     }
-
-    const cache = getCache(bucketName);
-    const cacheKey = `${bucket.bucketName}:${path}`;
-
-    if (cache && bucket.cacheOptions?.enabled && bucket.cacheOptions?.includeReads !== false) {
-        const cachedContent = cache.get(cacheKey);
-        if (cachedContent !== null) {
-            if (typeof cachedContent === "string") {
-                return new TextEncoder().encode(cachedContent);
-            }
-            return cachedContent;
-        }
-    }
-
-    try {
-        const content = await bucket.plugin.readBuffer(bucket.bucketName, path);
-
-        if (content !== null && cache && bucket.cacheOptions?.enabled && bucket.cacheOptions?.includeReads !== false) {
-            cache.set(cacheKey, content);
-        }
-
-        return content;
-    } catch (error: unknown) {
-        if (error instanceof Error) {
-            if (error.name === "NoSuchKey" || error.name === "NotFound") {
-                return null;
-            }
-            if ("code" in error && typeof error.code === "number" && error.code === 404) {
-                return null;
-            }
-            throw error;
-        }
-        const errorMessage = String(error);
-        throw new Error(`An unexpected non-Error value was thrown during file read: ${errorMessage}`);
-    }
+    return cache.get(path) ?? await cache.read(path, read);
 }
 
 /**
- * Delete a file from the bucket.
+ * Delete a file from the bucket. Does nothing if the file doesn't exist.
  *
  * @param path Path to the file
  * @param bucketName Optional name of the bucket instance to use
@@ -176,18 +119,11 @@ export async function readBuffer(path: string, bucketName?: string): Promise<Uin
  * ```
  */
 export async function deleteFile(path: string, bucketName?: string): Promise<void> {
-    const bucket = getBucket(bucketName);
-    if (!bucket) {
-        throw new Error(`Bucket ${bucketName || "default"} not initialized`);
-    }
+    assertValidPath(path);
+    const { bucket, cache } = getBucketWithCache(bucketName);
+    const remove = () => bucket.plugin.delete(bucket.bucketName, path);
 
-    await bucket.plugin.delete(bucket.bucketName, path);
-
-    const cache = getCache(bucketName);
-    if (cache) {
-        const cacheKey = `${bucket.bucketName}:${path}`;
-        cache.delete(cacheKey);
-    }
+    await (cache ? cache.change(path, remove) : remove());
 }
 
 /**
@@ -197,6 +133,7 @@ export async function deleteFile(path: string, bucketName?: string): Promise<voi
  * If the new path specifies the same directory but a different name, the file is renamed.
  * If both the directory and name change, the file is moved and renamed.
  * This is typically implemented as a copy to the new path followed by a deletion of the old path.
+ * An existing file at the new path is replaced, except on Dropbox where the move fails.
  *
  * @param oldPath The current path of the file
  * @param newPath The new path for the file
@@ -219,37 +156,29 @@ export async function deleteFile(path: string, bucketName?: string): Promise<voi
  * ```
  */
 export async function moveFile(oldPath: string, newPath: string, bucketName?: string): Promise<void> {
-    const bucket = getBucket(bucketName);
-    if (!bucket) {
-        throw new Error(`Bucket ${bucketName || "default"} not initialized`);
-    }
+    assertValidPath(oldPath);
+    assertValidPath(newPath);
+    const { bucket, cache } = getBucketWithCache(bucketName);
 
-    const cache = getCache(bucketName);
-    const oldCacheKey = `${bucket.bucketName}:${oldPath}`;
-    const newCacheKey = `${bucket.bucketName}:${newPath}`;
-
-    let cachedContent: string | Uint8Array | null = null;
-    if (cache) {
-        cachedContent = cache.get(oldCacheKey);
-        cache.delete(oldCacheKey);
-        cache.delete(newCacheKey);
-    }
+    const move = async () => {
+        if (oldPath !== newPath) {
+            await bucket.plugin.move(bucket.bucketName, oldPath, newPath);
+        } else if (!(await bucket.plugin.exists(bucket.bucketName, oldPath))) {
+            throw new StorageError(`File not found: ${oldPath}`, "not-found");
+        }
+    };
 
     try {
-        await bucket.plugin.move(bucket.bucketName, oldPath, newPath);
-
-        if (cache && cachedContent !== null && bucket.cacheOptions?.enabled) {
-            cache.set(newCacheKey, cachedContent);
-        }
+        await (cache ? cache.change(oldPath, () => cache.change(newPath, move)) : move());
     } catch (error) {
-        throw new Error(`Failed to move/rename file from ${oldPath} to ${newPath}: ${error}`);
+        throw new Error(`Failed to move/rename file from ${oldPath} to ${newPath}: ${error}`, { cause: error });
     }
 }
 
 /**
- * List files in a directory.
+ * List all files whose path starts with a prefix, including files in subdirectories.
  *
- * @param prefix Directory prefix to list files from (e.g., "folder/" or "folder/subfolder/")
+ * @param prefix Start of the paths to list (e.g., "folder/", "folder/subfolder/" or "folder/report-")
  * @param bucketName Optional name of the bucket instance to use
  * @returns Array of file paths
  * @throws Error if the bucket is not initialized or if the list operation fails
@@ -270,9 +199,6 @@ export async function moveFile(oldPath: string, newPath: string, bucketName?: st
  */
 export async function listFiles(prefix?: string, bucketName?: string): Promise<string[]> {
     const bucket = getBucket(bucketName);
-    if (!bucket) {
-        throw new Error(`Bucket ${bucketName || "default"} not initialized`);
-    }
 
     return await bucket.plugin.list(bucket.bucketName, prefix);
 }
@@ -298,28 +224,19 @@ export async function listFiles(prefix?: string, bucketName?: string): Promise<s
  * ```
  */
 export async function fileExists(path: string, bucketName?: string): Promise<boolean> {
+    assertValidPath(path);
     const bucket = getBucket(bucketName);
-    if (!bucket) {
-        throw new Error(`Bucket ${bucketName || "default"} not initialized`);
-    }
-
-    try {
-        return await bucket.plugin.exists(bucket.bucketName, path);
-    } catch (error) {
-        if ((error as Error).name === "NotFound") {
-            return false;
-        }
-        throw error;
-    }
+    return await bucket.plugin.exists(bucket.bucketName, path);
 }
 
 /**
  * Check authentication/connection to the bucket with minimal/no operational cost.
- * For S3/R2/Spaces, uses HeadBucketCommand. For GCS, uses getMetadata on the bucket.
+ * For S3/R2/Spaces, uses a HEAD request on the bucket. For GCS, reads the bucket metadata.
+ * For the filesystem provider, checks that the root directory exists.
  *
  * @param bucketName Optional name of the bucket instance to use
- * @returns True if authentication succeeds, false otherwise
- * @throws Error if the bucket is not initialized or if the check operation fails for reasons other than auth
+ * @returns True if authentication succeeds, false if the credentials are rejected
+ * @throws Error if the bucket is not initialized or if the check fails for other reasons, for example a network failure
  *
  * @example
  * ```ts
@@ -329,25 +246,5 @@ export async function fileExists(path: string, bucketName?: string): Promise<boo
  */
 export async function checkBucketAuth(bucketName?: string): Promise<boolean> {
     const bucket = getBucket(bucketName);
-    if (!bucket) {
-        throw new Error(`Bucket ${bucketName || "default"} not initialized`);
-    }
-    try {
-        return await bucket.plugin.checkAuth(bucket.bucketName);
-    } catch (error) {
-        if (error && typeof error === "object") {
-            // Check for Forbidden error by name
-            if ("name" in error && error.name === "Forbidden") {
-                return false;
-            }
-            // Check for AWS SDK error with 403 status code
-            if ("$metadata" in error && typeof error.$metadata === "object" && error.$metadata !== null) {
-                const metadata = error.$metadata as { httpStatusCode?: number };
-                if (metadata.httpStatusCode === 403) {
-                    return false;
-                }
-            }
-        }
-        return false;
-    }
+    return await bucket.plugin.checkAuth(bucket.bucketName);
 }

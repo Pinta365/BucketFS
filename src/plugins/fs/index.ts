@@ -1,6 +1,7 @@
+import type { BucketConfig } from "../../bucketConfig.ts";
 import type { ProviderPlugin } from "../../plugin.ts";
 import { FSStorage } from "./storage.ts";
-import { exists, isDir } from "./fsCompat.ts";
+import { isDir } from "./fsCompat.ts";
 
 /**
  * Filesystem storage plugin implementation.
@@ -34,8 +35,7 @@ class FSPlugin implements ProviderPlugin {
     }
 
     async move(_bucketName: string, oldPath: string, newPath: string): Promise<void> {
-        await this.storage.copy(oldPath, newPath);
-        await this.storage.delete(oldPath);
+        await this.storage.move(oldPath, newPath);
     }
 
     async list(_bucketName: string, prefix?: string): Promise<string[]> {
@@ -47,8 +47,7 @@ class FSPlugin implements ProviderPlugin {
     }
 
     async checkAuth(_bucketName: string): Promise<boolean> {
-        const rootPath = this.storage.root;
-        return (await exists(rootPath)) && (await isDir(rootPath));
+        return await isDir(this.storage.root);
     }
 }
 
@@ -57,18 +56,9 @@ class FSPlugin implements ProviderPlugin {
  * @param config Full bucket configuration
  * @returns A new FSPlugin instance
  */
-export async function createPlugin(config: {
-    provider: string;
-    bucketName: string;
-    region?: string;
-    accountId?: string;
-    projectId?: string;
-    rootDirectory?: string;
-    credentials?: unknown;
-    cache?: unknown;
-}): Promise<ProviderPlugin> {
+export function createPlugin(config: BucketConfig): Promise<ProviderPlugin> {
     if (!config.rootDirectory) {
         throw new Error("Root directory is required for filesystem provider");
     }
-    return new FSPlugin(config.rootDirectory);
+    return Promise.resolve(new FSPlugin(config.rootDirectory));
 }

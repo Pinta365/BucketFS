@@ -4,33 +4,25 @@
  * Uses standard runtime APIs to avoid external dependencies.
  */
 
-export { mkdir, readdir, readFile, unlink, writeFile } from "node:fs/promises";
-export { dirname, join, normalize } from "node:path";
+export { mkdir, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+export { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { mkdir, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 /**
- * Checks if a file or directory exists at the specified path.
- *
- * @param path - The path to the file or directory.
- * @returns True if the file or directory exists, otherwise false.
+ * Gets information about a path, or null if nothing exists there.
  */
-export async function exists(path: string): Promise<boolean> {
+async function statOrNull(path: string): Promise<Awaited<ReturnType<typeof stat>> | null> {
     try {
-        await stat(path);
-        return true;
+        return await stat(path);
     } catch (error) {
-        // Check for NotFoundError or ENOENT error code
-        if (
-            error instanceof Error &&
-            (error.name === "NotFoundError" ||
-                (error as { code?: string }).code === "ENOENT")
-        ) {
-            return false;
-        } else {
-            throw error;
+        const code = (error as { code?: string }).code;
+        // ENOTDIR means that a parent in the path is a file
+        if (code === "ENOENT" || code === "ENOTDIR") {
+            return null;
         }
+        throw error;
     }
 }
 
@@ -41,21 +33,7 @@ export async function exists(path: string): Promise<boolean> {
  * @returns True if the path exists and is a directory, false otherwise.
  */
 export async function isDir(path: string): Promise<boolean> {
-    try {
-        const result = await stat(path);
-        return result.isDirectory();
-    } catch (error) {
-        // Check for NotFoundError or ENOENT error code
-        if (
-            error instanceof Error &&
-            (error.name === "NotFoundError" ||
-                (error as { code?: string }).code === "ENOENT")
-        ) {
-            return false;
-        } else {
-            throw error;
-        }
-    }
+    return (await statOrNull(path))?.isDirectory() ?? false;
 }
 
 /**
@@ -65,21 +43,7 @@ export async function isDir(path: string): Promise<boolean> {
  * @returns True if the path exists and is a regular file, false otherwise.
  */
 export async function isFile(path: string): Promise<boolean> {
-    try {
-        const result = await stat(path);
-        return result.isFile();
-    } catch (error) {
-        // Check for NotFoundError or ENOENT error code
-        if (
-            error instanceof Error &&
-            (error.name === "NotFoundError" ||
-                (error as { code?: string }).code === "ENOENT")
-        ) {
-            return false;
-        } else {
-            throw error;
-        }
-    }
+    return (await statOrNull(path))?.isFile() ?? false;
 }
 
 /**

@@ -1,71 +1,60 @@
+import type { BucketConfig } from "../../bucketConfig.ts";
+import { authSucceeds } from "../../errors.ts";
 import type { ProviderPlugin } from "../../plugin.ts";
 import {
     copyObject,
     deleteObject,
-    downloadObjectAsBuffer,
-    downloadObjectAsString,
+    downloadObject,
     getBucketMetadata,
     listObjects,
     objectExists,
     uploadObject,
 } from "./api.ts";
-import type { ServiceAccountCredentials } from "./auth.ts";
+import { type ServiceAccountCredentials, TokenProvider } from "./auth.ts";
 
 /**
  * Google Cloud Storage plugin implementation.
  * Uses GCS JSON API directly via fetch
  */
 class GCSPlugin implements ProviderPlugin {
-    private credentials: ServiceAccountCredentials;
+    private tokens: TokenProvider;
 
     constructor(credentials: ServiceAccountCredentials) {
-        this.credentials = credentials;
+        this.tokens = new TokenProvider(credentials);
     }
 
     async write(bucketName: string, path: string, content: string | Uint8Array): Promise<void> {
-        await uploadObject(this.credentials, bucketName, path, content);
+        await uploadObject(this.tokens, bucketName, path, content);
     }
 
     async read(bucketName: string, path: string): Promise<string | null> {
-        return await downloadObjectAsString(this.credentials, bucketName, path);
+        const content = await this.readBuffer(bucketName, path);
+        return content === null ? null : new TextDecoder().decode(content);
     }
 
     async readBuffer(bucketName: string, path: string): Promise<Uint8Array | null> {
-        return await downloadObjectAsBuffer(this.credentials, bucketName, path);
+        return await downloadObject(this.tokens, bucketName, path);
     }
 
     async delete(bucketName: string, path: string): Promise<void> {
-        await deleteObject(this.credentials, bucketName, path);
+        await deleteObject(this.tokens, bucketName, path);
     }
 
     async move(bucketName: string, oldPath: string, newPath: string): Promise<void> {
-        await copyObject(this.credentials, bucketName, oldPath, newPath);
-        await deleteObject(this.credentials, bucketName, oldPath);
+        await copyObject(this.tokens, bucketName, oldPath, newPath);
+        await deleteObject(this.tokens, bucketName, oldPath);
     }
 
     async list(bucketName: string, prefix?: string): Promise<string[]> {
-        return await listObjects(this.credentials, bucketName, prefix);
+        return await listObjects(this.tokens, bucketName, prefix);
     }
 
     async exists(bucketName: string, path: string): Promise<boolean> {
-        return await objectExists(this.credentials, bucketName, path);
+        return await objectExists(this.tokens, bucketName, path);
     }
 
     async checkAuth(bucketName: string): Promise<boolean> {
-        try {
-            await getBucketMetadata(this.credentials, bucketName);
-            return true;
-        } catch (error) {
-            if (error instanceof Error) {
-                if (error.message.includes("403") || error.message.includes("Forbidden")) {
-                    return false;
-                }
-                if (error.message.includes("401") || error.message.includes("Unauthorized")) {
-                    return false;
-                }
-            }
-            return false;
-        }
+        return await authSucceeds(() => getBucketMetadata(this.tokens, bucketName));
     }
 }
 
@@ -74,16 +63,7 @@ class GCSPlugin implements ProviderPlugin {
  * @param config Full bucket configuration
  * @returns A new GCSPlugin instance
  */
-export function createPlugin(config: {
-    provider: string;
-    bucketName: string;
-    region?: string;
-    accountId?: string;
-    projectId?: string;
-    rootDirectory?: string;
-    credentials?: unknown;
-    cache?: unknown;
-}): Promise<ProviderPlugin> {
+export function createPlugin(config: BucketConfig): Promise<ProviderPlugin> {
     if (!config.projectId) {
         throw new Error("Project ID is required for Google Cloud Storage provider");
     }

@@ -3,6 +3,8 @@
  * Uses Web Crypto API for JWT signing - runtime agnostic.
  */
 
+import { StorageError } from "../../errors.ts";
+
 /**
  * Service account credentials
  */
@@ -19,11 +21,6 @@ interface CachedToken {
     accessToken: string;
     expiresAt: number;
 }
-
-/**
- * Token cache (in-memory, per instance)
- */
-let tokenCache: CachedToken | null = null;
 
 /**
  * OAuth 2.0 token endpoint
@@ -122,7 +119,7 @@ async function signJWT(header: string, claims: string, privateKey: CryptoKey): P
 /**
  * Exchange JWT for access token
  */
-async function exchangeJWTForToken(jwt: string): Promise<string> {
+async function exchangeJWTForToken(jwt: string): Promise<CachedToken> {
     const response = await fetch(TOKEN_ENDPOINT, {
         method: "POST",
         headers: {
@@ -136,42 +133,57 @@ async function exchangeJWTForToken(jwt: string): Promise<string> {
 
     if (!response.ok) {
         const errorText = await response.text();
-        throw new Error(`Failed to get access token: ${response.status} ${response.statusText} - ${errorText}`);
+        const isRejected = response.status === 401 || errorText.includes("invalid_grant");
+        throw new StorageError(
+            `Failed to get access token: ${response.status} ${response.statusText} - ${errorText}`,
+            isRejected ? "unauthorized" : "other",
+            response.status,
+        );
     }
 
     const data = await response.json() as { access_token: string; expires_in: number };
-    return data.access_token;
+    return { accessToken: data.access_token, expiresAt: Date.now() + (data.expires_in || 3600) * 1000 };
 }
 
 /**
- * Get access token for service account.
- * Caches token until expiration (1 hour).
+ * Provides access tokens for one service account.
+ * Tokens are reused until they are about to expire.
  */
-export async function getAccessToken(credentials: ServiceAccountCredentials): Promise<string> {
-    const scope = credentials.scope || DEFAULT_GCS_SCOPE;
+export class TokenProvider {
+    private credentials: ServiceAccountCredentials;
+    private token: Promise<CachedToken> | null = null;
 
-    // Check cache (invalidate if scope changed)
-    if (tokenCache && tokenCache.expiresAt > Date.now() + 60000) {
-        // Return cached token if it has more than 1 minute left
-        return tokenCache.accessToken;
+    constructor(credentials: ServiceAccountCredentials) {
+        this.credentials = credentials;
     }
 
-    // Create JWT
-    const header = createJWTHeader();
-    const claims = createJWTClaims(credentials.clientEmail, scope);
+    /**
+     * Get a valid access token. Simultaneous calls share the same token request.
+     */
+    async getAccessToken(): Promise<string> {
+        const current = this.token;
+        if (current) {
+            const { accessToken, expiresAt } = await current;
+            // Use the token if it has more than 1 minute left
+            if (expiresAt > Date.now() + 60000) {
+                return accessToken;
+            }
+        }
 
-    // Import and sign
-    const privateKey = await importPrivateKey(credentials.privateKey);
-    const jwt = await signJWT(header, claims, privateKey);
+        // Another call may have started a new request while this one was waiting
+        if (this.token === current) {
+            const request = this.requestToken();
+            this.token = request;
+            request.catch(() => {
+                if (this.token === request) this.token = null;
+            });
+        }
+        return (await this.token!).accessToken;
+    }
 
-    // Exchange for access token
-    const accessToken = await exchangeJWTForToken(jwt);
-
-    // Cache token (expires in 1 hour, but we'll refresh after 59 minutes)
-    tokenCache = {
-        accessToken,
-        expiresAt: Date.now() + 3540000, // 59 minutes
-    };
-
-    return accessToken;
+    private async requestToken(): Promise<CachedToken> {
+        const { clientEmail, privateKey, scope = DEFAULT_GCS_SCOPE } = this.credentials;
+        const key = await importPrivateKey(privateKey);
+        return await exchangeJWTForToken(await signJWT(createJWTHeader(), createJWTClaims(clientEmail, scope), key));
+    }
 }

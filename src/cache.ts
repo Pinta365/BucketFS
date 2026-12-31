@@ -2,25 +2,32 @@
  * Cache entry structure for storing file contents.
  */
 interface CacheEntry {
-    /** The cached content (string or binary) */
-    content: string | Uint8Array;
+    /** The cached content */
+    content: Uint8Array;
     /** Timestamp when the entry was created/updated */
     timestamp: number;
-    /** Optional ETag for future validation */
-    etag?: string;
-    /** Size of the content in bytes */
-    sizeBytes: number;
+}
+
+/**
+ * Marks an ongoing read or write of a key. It stops being valid when the key changes meanwhile,
+ * so that the result of a slow operation never replaces newer content.
+ */
+interface PendingOperation {
+    key: string;
+    valid: boolean;
 }
 
 /**
  * In-memory cache for bucket file operations.
- * Implements LRU (Least Recently Used) eviction when cache size or memory limit is reached.
+ * Evicts the least recently used entry when the cache size or memory limit is reached.
  */
 export class Cache {
-    private entries: Map<string, CacheEntry>;
+    /** Ordered from least to most recently used */
+    private entries: Map<string, CacheEntry> = new Map();
+    private pending: Set<PendingOperation> = new Set();
     private maxSize?: number;
     private maxMemorySize?: number;
-    private currentMemorySize: number;
+    private currentMemorySize = 0;
     private ttl?: number;
 
     /**
@@ -31,108 +38,70 @@ export class Cache {
      * @param ttl Time-to-live in milliseconds (undefined = no expiration)
      */
     constructor(maxSize?: number, maxMemorySize?: number, ttl?: number) {
-        this.entries = new Map();
         this.maxSize = maxSize;
         this.maxMemorySize = maxMemorySize;
-        this.currentMemorySize = 0;
         this.ttl = ttl;
     }
 
     /**
-     * Calculate the size of content in bytes.
-     */
-    private calculateSize(content: string | Uint8Array): number {
-        if (typeof content === "string") {
-            // UTF-16 encoding: 2 bytes per character (approximation)
-            return content.length * 2;
-        } else {
-            return content.length;
-        }
-    }
-
-    /**
-     * Get cached content for a key.
+     * Get a copy of the cached content for a key.
      *
      * @param key Cache key
      * @returns Cached content or null if not found/expired
      */
-    get(key: string): string | Uint8Array | null {
+    get(key: string): Uint8Array | null {
         const entry = this.entries.get(key);
         if (!entry) {
             return null;
         }
 
-        // Check TTL expiration
         if (this.ttl && (Date.now() - entry.timestamp) > this.ttl) {
-            this.delete(key);
+            this.remove(key);
             return null;
         }
 
-        return entry.content;
+        // Move the entry to the most recently used position
+        this.entries.delete(key);
+        this.entries.set(key, entry);
+
+        return new Uint8Array(entry.content);
     }
 
     /**
-     * Store content in cache.
+     * Store a copy of the content in the cache.
+     * Content that is larger than the memory limit is not cached.
      *
      * @param key Cache key
      * @param content Content to cache
-     * @param etag Optional ETag for validation
      */
-    set(key: string, content: string | Uint8Array, etag?: string): void {
-        const contentSize = this.calculateSize(content);
-        const existingEntry = this.entries.get(key);
-        const existingSize = existingEntry ? existingEntry.sizeBytes : 0;
+    set(key: string, content: Uint8Array): void {
+        this.remove(key);
 
-        // Evict entries until both limits are satisfied
-        while (true) {
-            // Calculate new memory size if we add/update this entry
-            const newMemorySize = this.currentMemorySize - existingSize + contentSize;
-
-            // Check if we need to evict entries to make room
-            const exceedsMemoryLimit = this.maxMemorySize !== undefined && newMemorySize > this.maxMemorySize;
-            const exceedsSizeLimit = this.maxSize !== undefined &&
-                this.entries.size >= this.maxSize &&
-                !this.entries.has(key);
-
-            // If no limits are exceeded, we're done
-            if (!exceedsMemoryLimit && !exceedsSizeLimit) {
-                break;
-            }
-
-            // Check if there are any entries to evict
-            if (this.entries.size === 0) {
-                // No entries to evict - the entry itself might be too large, but we'll try to add it anyway
-                break;
-            }
-
-            // Evict one entry and check again
-            this.evictLRU();
+        const maxSize = this.maxSize ?? Infinity;
+        const maxMemorySize = this.maxMemorySize ?? Infinity;
+        if (maxSize < 1 || content.length > maxMemorySize) {
+            return;
         }
 
-        // Update or add the entry
-        if (existingEntry) {
-            this.currentMemorySize -= existingEntry.sizeBytes;
+        while (this.entries.size + 1 > maxSize || this.currentMemorySize + content.length > maxMemorySize) {
+            const leastRecentlyUsed = this.entries.keys().next();
+            if (leastRecentlyUsed.done) break;
+            this.remove(leastRecentlyUsed.value);
         }
 
-        this.currentMemorySize += contentSize;
-        this.entries.set(key, {
-            content,
-            timestamp: Date.now(),
-            etag,
-            sizeBytes: contentSize,
-        });
+        this.currentMemorySize += content.length;
+        this.entries.set(key, { content: new Uint8Array(content), timestamp: Date.now() });
     }
 
     /**
-     * Delete a cache entry.
+     * Delete a cache entry, and keep ongoing operations on the key from caching their result.
      *
      * @param key Cache key to delete
      */
     delete(key: string): void {
-        const entry = this.entries.get(key);
-        if (entry) {
-            this.currentMemorySize -= entry.sizeBytes;
-            this.entries.delete(key);
+        this.remove(key);
+        for (const operation of this.pending) {
+            if (operation.key === key) operation.valid = false;
         }
     }
 
@@ -142,6 +111,50 @@ export class Cache {
     clear(): void {
         this.entries.clear();
         this.currentMemorySize = 0;
+        for (const operation of this.pending) {
+            operation.valid = false;
+        }
+    }
+
+    /**
+     * Run a storage read, and cache its result unless the key changed while it was running.
+     */
+    async read(key: string, operation: () => Promise<Uint8Array | null>): Promise<Uint8Array | null> {
+        const pending = this.start(key);
+        try {
+            const content = await operation();
+            if (content !== null && pending.valid) {
+                this.set(key, content);
+            }
+            return content;
+        } finally {
+            this.pending.delete(pending);
+        }
+    }
+
+    /**
+     * Run a storage operation that changes the key, and drop what was cached for it.
+     *
+     * @param key Cache key
+     * @param operation The storage operation
+     * @param content The new content to cache, if any
+     */
+    async change(key: string, operation: () => Promise<void>, content?: Uint8Array): Promise<void> {
+        this.delete(key);
+        const pending = this.start(key);
+        try {
+            await operation();
+        } catch (error) {
+            // The storage may or may not have applied the change
+            pending.valid = false;
+            throw error;
+        } finally {
+            this.pending.delete(pending);
+            this.delete(key);
+        }
+        if (content && pending.valid) {
+            this.set(key, content);
+        }
     }
 
     /**
@@ -180,27 +193,17 @@ export class Cache {
         return this.maxMemorySize;
     }
 
-    /**
-     * Evict the least recently used entry from cache.
-     */
-    private evictLRU(): void {
-        // Find oldest entry and remove it
-        let oldestKey: string | null = null;
-        let oldestTime = Infinity;
+    private start(key: string): PendingOperation {
+        const operation = { key, valid: true };
+        this.pending.add(operation);
+        return operation;
+    }
 
-        for (const [key, entry] of this.entries) {
-            if (entry.timestamp < oldestTime) {
-                oldestTime = entry.timestamp;
-                oldestKey = key;
-            }
-        }
-
-        if (oldestKey) {
-            const entry = this.entries.get(oldestKey);
-            if (entry) {
-                this.currentMemorySize -= entry.sizeBytes;
-                this.entries.delete(oldestKey);
-            }
+    private remove(key: string): void {
+        const entry = this.entries.get(key);
+        if (entry) {
+            this.currentMemorySize -= entry.content.length;
+            this.entries.delete(key);
         }
     }
 }

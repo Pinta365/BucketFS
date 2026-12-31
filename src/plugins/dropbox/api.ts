@@ -2,6 +2,8 @@
  * Dropbox API client for direct REST API calls.
  */
 
+import { kindFromStatus, StorageError, type StorageErrorKind } from "../../errors.ts";
+
 /**
  * API endpoint constants
  */
@@ -23,6 +25,42 @@ export interface ApiRequestOptions {
     method?: string;
     body?: BodyInit;
     apiArg?: unknown;
+}
+
+/**
+ * Error details in a Dropbox response, for example
+ * `{ ".tag": "path_lookup", "path_lookup": { ".tag": "not_found" } }`
+ */
+interface DropboxErrorDetails {
+    ".tag"?: string;
+    [key: string]: unknown;
+}
+
+/**
+ * Serialize a value to JSON that is safe to send in a HTTP header, which can't hold all characters
+ */
+function toHeaderJson(value: unknown): string {
+    return JSON.stringify(value).replace(
+        /[\u007f-\uffff]/g,
+        (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`,
+    );
+}
+
+/**
+ * Find out what kind of failure an error response is about
+ */
+function getErrorKind(status: number, details: DropboxErrorDetails | undefined, text: string): StorageErrorKind {
+    const tag = details?.[".tag"];
+    const reason = tag ? (details?.[tag] as DropboxErrorDetails | undefined)?.[".tag"] : undefined;
+    if (tag === "not_found" || reason === "not_found") {
+        return "not-found";
+    }
+    // A malformed token gives a 400 with a plain text message
+    if (status === 400 && text.includes("access token")) {
+        return "unauthorized";
+    }
+    const kind = kindFromStatus(status);
+    return kind === "not-found" ? "other" : kind;
 }
 
 /**
@@ -50,7 +88,7 @@ export async function apiRequest<T>(
         if (!apiArg) {
             throw new Error("Dropbox content endpoints require apiArg parameter");
         }
-        headers["Dropbox-API-Arg"] = JSON.stringify(apiArg);
+        headers["Dropbox-API-Arg"] = toHeaderJson(apiArg);
         requestBody = body;
     } else {
         if (apiArg !== undefined && apiArg !== null) {
@@ -69,19 +107,21 @@ export async function apiRequest<T>(
 
     if (!response.ok) {
         const errorText = await response.text();
-        let errorData: unknown;
+        let error: { error?: DropboxErrorDetails; error_summary?: string } = {};
         try {
-            errorData = JSON.parse(errorText);
+            error = JSON.parse(errorText);
         } catch {
-            errorData = errorText;
+            // Not all errors are JSON, use the text as it is
         }
 
-        const error = errorData as { error?: { ".tag"?: string }; error_summary?: string };
-        if (error.error?.[".tag"] === "path" || error.error?.[".tag"] === "not_found") {
-            throw new Error(`File not found: ${error.error_summary || "Unknown error"}`);
-        }
-        throw new Error(
-            `Dropbox API error: ${response.status} ${response.statusText} - ${error.error_summary || errorText}`,
+        const summary = error.error_summary || errorText;
+        const kind = getErrorKind(response.status, error.error, errorText);
+        throw new StorageError(
+            kind === "not-found"
+                ? `File not found: ${summary}`
+                : `Dropbox API error: ${response.status} ${response.statusText} - ${summary}`,
+            kind,
+            response.status,
         );
     }
 

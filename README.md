@@ -150,8 +150,8 @@ await initBucket({
 ### Filesystem Provider
 
 The filesystem provider stores files on the local filesystem. Perfect for local development, testing, or when you need
-persistent storage without cloud services. Uses `@cross/fs` for cross-runtime compatibility (Deno, Node.js, Bun). No
-credentials needed!
+persistent storage without cloud services. Works in Deno, Node.js and Bun. No credentials needed! The root directory is
+created on the first write, and paths can't leave it.
 
 ```typescript
 await initBucket({
@@ -229,8 +229,16 @@ Initialize a bucket with the specified configuration. Optionally provides a cust
 allowing you to manage multiple buckets simultaneously. Returns the name of the initialized bucket instance.
 
 BucketFS uses a plugin-based architecture where each storage provider is implemented as an isolated plugin. Plugins are
-lazy-loaded only when their provider is used, ensuring dependencies aren't loaded unless needed. For example, using the
-memory or filesystem providers won't load cloud storage SDK dependencies.
+lazy-loaded only when their provider is used.
+
+Every call creates an independent instance, and replaces an existing instance with the same name. Give buckets that have
+the same `bucketName`, for example in different regions, different names:
+
+```typescript
+await initBucket({ ...config, region: "eu-west-1" }, "europe");
+await initBucket({ ...config, region: "us-east-1" }, "america");
+await writeFile("test.txt", "Hello", "europe");
+```
 
 #### `getBucket(name?: string): BucketInstance`
 
@@ -247,6 +255,8 @@ reset.
 List the names of all currently active bucket instances. Returns an array of strings.
 
 ### File Operations
+
+Paths use `/` as the separator. Empty paths and paths with `.` or `..` segments are rejected.
 
 #### `writeFile(path: string, content: string | Uint8Array, bucketName?: string): Promise<void>`
 
@@ -268,28 +278,54 @@ failures. This is useful for reading binary files (images, videos, etc.) without
 
 #### `deleteFile(path: string, bucketName?: string): Promise<void>`
 
-Delete a file at the specified `path` from the bucket. An optional `bucketName` can be provided to delete from a
-specific initialized bucket instance.
+Delete a file at the specified `path` from the bucket. Does nothing if the file doesn't exist. An optional `bucketName`
+can be provided to delete from a specific initialized bucket instance.
 
 #### `moveFile(oldPath: string, newPath: string, bucketName?: string): Promise<void>`
 
 Move or rename a file in the bucket. This operation moves a file from an `oldPath` to a `newPath`. If the new path
 specifies a different directory, the file is moved. If the new path specifies the same directory but a different name,
 the file is renamed. If both the directory and name change, the file is moved and renamed. This is typically implemented
-as a copy to the new path followed by a deletion of the old path. An optional `bucketName` can be provided to perform
-the operation on a specific initialized bucket instance.
+as a copy to the new path followed by a deletion of the old path. An existing file at the new path is replaced, except
+on Dropbox where the move fails. An optional `bucketName` can be provided to perform the operation on a specific
+initialized bucket instance.
 
 #### `listFiles(prefix?: string, bucketName?: string): Promise<string[]>`
 
-List files in the bucket. Returns an array of file paths. An optional `prefix` can be provided to list files within a
-specific virtual directory (e.g., `"my-folder/"`). An optional `bucketName` can be provided to list files from a
-specific initialized bucket instance.
+List all files in the bucket, including those in subdirectories. Returns an array of file paths. An optional `prefix`
+limits the list to paths that start with it. End it with a slash to list a directory (e.g., `"my-folder/"`). An optional
+`bucketName` can be provided to list files from a specific initialized bucket instance.
 
 #### `fileExists(path: string, bucketName?: string): Promise<boolean>`
 
 Check if a file exists at the specified `path` in the bucket. Returns `true` if the file exists, `false` otherwise.
-Throws an error if the check operation fails (other than the file not being found). An optional `bucketName` can be
-provided to check within a specific initialized bucket instance.
+Throws an error if the check operation fails (other than the file not being found). S3-compatible providers also answer
+`false` when the bucket itself is missing. An optional `bucketName` can be provided to check within a specific
+initialized bucket instance.
+
+#### `checkBucketAuth(bucketName?: string): Promise<boolean>`
+
+Check the credentials with a request that costs little or nothing. Returns `false` if they are rejected, and throws an
+error if the check fails for another reason, for example a network failure. The filesystem provider checks that the root
+directory exists.
+
+### Errors
+
+Failures reported by a storage provider are thrown as a `StorageError`, with a `kind` and the HTTP `status` if there is
+one. The kinds are `not-found`, `unauthorized`, `invalid-path` and `other`. Network failures are thrown as they are.
+`moveFile` wraps the error, which is then available as its `cause`.
+
+```typescript
+import { StorageError, writeFile } from "@pinta365/bucketfs";
+
+try {
+    await writeFile("test.txt", "Hello");
+} catch (error) {
+    if (error instanceof StorageError && error.kind === "unauthorized") {
+        console.error("Check the credentials");
+    }
+}
+```
 
 ### Cache Management
 
